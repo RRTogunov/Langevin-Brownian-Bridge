@@ -18,3 +18,14 @@ load_reindeer_tracks <- function(covs, lib = NULL, crs = "EPSG:25833") {
                    ID = rd$animal_year_id)
   track_steps(tr, dt_units = "hours")
 }
+
+#' Format reindeer covariate names for plots (as in the estimate plots)
+#'
+#' @param coef covariate (layer) names, e.g. "mountain_rock", "slope2"
+#' @return sentence-case titles; quadratics ("...2") get a superscript 2
+coef_title <- function(coef) {
+  coef <- stringr::str_replace_all(coef, "_", " ") |> stringr::str_to_sentence() |>
+    stringr::str_replace("Resevoirs", "Reservoirs")  # fix typo in source column name
+  ifelse(stringr::str_detect(coef, "2$"),  # quadratics
+         stringr::str_replace(coef, "2$", "\u00b2"), coef)
+}

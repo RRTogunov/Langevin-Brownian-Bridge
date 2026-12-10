@@ -17,6 +17,11 @@
 #     all    fit every row serially (local runs)
 # Re-running skips methods already on disk
 # set BBIS_OVERWRITE=TRUE to refit.
+# set FIT_METHODS (comma-separated, default all) to fit only some methods, e.g.
+# re-fit only the SSFs, leaving the BBIS and Euler checkpoints untouched:
+#   FIT_METHODS=ssf BBIS_OVERWRITE=TRUE Rscript case_studies/reindeer/reindeer_fit.R all
+# Re-fits reuse the seed stored with the existing checkpoint and report betas
+# that differ from it (warning "beta changed"; old betas kept as beta_prev).
 
 # setup workspace --------------------------------------------------------- ####
 library(here)
@@ -52,6 +57,11 @@ ssf_tol_frac  <- 1 / 6  # resampling tolerance, fraction of the interval
 # compute
 ncores    <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = "10"))
 overwrite <- as.logical(Sys.getenv("BBIS_OVERWRITE", unset = "FALSE"))
+fit_methods <- trimws(strsplit(Sys.getenv("FIT_METHODS", unset = paste(methods, collapse = ",")),
+                               ",")[[1]])
+if (!all(fit_methods %in% methods))
+  stop(sprintf("FIT_METHODS must be in %s (got '%s')", paste(methods, collapse = ", "),
+               paste(setdiff(fit_methods, methods), collapse = ", ")))
 oneimpact_lib <- "/cluster/projects/nn11017k/BioDivMapping/R"  # oneimpact on Saga
 if (!dir.exists(oneimpact_lib)) oneimpact_lib <- NULL
 
@@ -88,12 +98,26 @@ fit_label <- function(row, method) {
   if (row$legacy && checkpoint_exists(fits_dir, old)) old else paste(method, row$data, sep = "_")
 }
 
-#' Methods still to fit for one data set
+#' Methods still to fit for one data set (within FIT_METHODS)
 #' @param row grid row
 #' @return subset of methods
 to_fit <- function(row) {
-  if (overwrite) return(methods)
-  methods[!vapply(methods, function(m) checkpoint_exists(fits_dir, fit_label(row, m)), logical(1))]
+  if (overwrite) return(fit_methods)
+  fit_methods[!vapply(fit_methods, function(m) checkpoint_exists(fits_dir, fit_label(row, m)),
+                      logical(1))]
+}
+
+#' Seed of a data set: the one stored with its checkpoints if any are on disk
+#' (fits from before anchors were added used 1000 * fold index + interval, not
+#' the grid seed), so a re-fit draws the same bridges / random steps
+#' @param row grid row
+#' @return seed
+fit_seed <- function(row) {
+  for (m in methods) {
+    fp <- checkpoint_path(fits_dir, fit_label(row, m))
+    if (file.exists(fp)) return(readRDS(fp)$seed)
+  }
+  row$seed
 }
 
 #' Fit one method to one data set and write its checkpoint
@@ -106,6 +130,8 @@ to_fit <- function(row) {
 #'               error is caught and stored as a failed fit
 save_fit <- function(row, method, train, expr) {
   label <- fit_label(row, method)
+  # previous fit of the same data set (a re-fit), to check its betas are reproduced
+  prev <- if (checkpoint_exists(fits_dir, label)) readRDS(checkpoint_path(fits_dir, label))
   fit <- tryCatch(expr, error = function(err) {
     warning(sprintf("%s failed: %s", label, conditionMessage(err)))
     list(beta = setNames(rep(NA_real_, nlyr(covs_raw)), names(covs_raw)),
@@ -115,6 +141,15 @@ save_fit <- function(row, method, train, expr) {
   })
   # save the data set's description with the fit, so each checkpoint describes itself
   fit$beta <- fit$beta[names(covs_raw)]
+  if (!is.null(prev)) {
+    fit$beta_prev <- prev$beta[names(covs_raw)]
+    d <- max(abs(fit$beta - fit$beta_prev))
+    if (isTRUE(d < 1e-6)) {
+      message(sprintf("  %s: betas reproduced (max |diff| = %.1g)", label, d))
+    } else {
+      warning(sprintf("%s: beta changed on re-fit (max |diff| = %.3g)", label, d))
+    }
+  }
   write_checkpoint(c(list(method = method, interval = row$interval, anchor_h = row$anchor_h,
                           fold = row$fold, smooth_km = unname(smooth_km[method]),
                           M = if (method == "bbis") M else NA, seed = row$seed,
@@ -147,6 +182,7 @@ if (anyNA(cells) || any(cells < 1 | cells > nrow(grid)))
 for (i in cells) {
   row  <- grid[i, ]
   todo <- to_fit(row)
+  row$seed <- fit_seed(row)
   if (!length(todo)) {
     message(sprintf("skip %s (all methods on disk)", row$data))
     next
@@ -157,22 +193,26 @@ for (i in cells) {
   # withhold one animal-year, then thin the training tracks to the fixed-hour schedule
   train <- thin_track(tracks[tracks$ID != row$fold, ], row$interval, row$anchor_h)
 
-  # iSSF on the raw covariates; step duration = the thinned interval
-  message("fitting SSF")
+  # iSSF on the raw covariates; step duration = the thinned interval.
+  # move and sl_distr (tentative gamma per animal) give the fitted step kernel
+  # used by the ssf_conv UD (reindeer_summarise.R)
   if ("ssf" %in% todo) save_fit(row, "ssf", train, {
+    message("fitting SSF")
     s <- fit_ssf(train, cov_fields[[as.character(smooth_km[["ssf"]])]],
                  resample_rate = row$interval, tolerance = row$interval * ssf_tol_frac,
                  n_control = ssf_n_control, seed = row$seed)
-    list(beta = s$beta, sigma = NA_real_, loglik = s$loglik, convergence = 0,
+    list(beta = s$beta, move = s$move, sl_distr = s$sl_distr,
+         sigma = NA_real_, loglik = s$loglik, convergence = 0,
          converged = all(is.finite(s$beta)), n_attempts = 1, time_secs = s$time_secs,
          ess = ess_summary(NULL))
   })
 
   # Euler; its gamma2 (hours) also seeds init_sigma for BBIS, so fit it for either
-  message("fitting euler")
-  euler <- if (any(c("euler", "bbis") %in% todo))
+  euler <- if (any(c("euler", "bbis") %in% todo)) {
+    message("fitting euler")
     tryCatch(fit_euler(train, cov_fields[[as.character(smooth_km[["euler"]])]]),
              error = function(err) err)
+  }
   if ("euler" %in% todo) save_fit(row, "euler", train, {
     if (inherits(euler, "error")) stop(euler)
     list(beta = euler$beta, sigma = euler$gamma2, loglik = euler$loglik, convergence = 0,
@@ -181,8 +221,8 @@ for (i in cells) {
   })
 
   # BBIS
-  message("fitting BBIS")
   if ("bbis" %in% todo) save_fit(row, "bbis", train, {
+    message("fitting BBIS")
     init_sigma <- if (!inherits(euler, "error") && is.finite(euler$gamma2) &&
                       euler$gamma2 > lower_sigma) euler$gamma2 else 1
     r <- fit_langevin_bbis_retry(train, cov_fields[[as.character(smooth_km[["bbis"]])]],

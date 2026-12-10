@@ -54,7 +54,9 @@ potential_GPU <- function(
     habitat_tile = NULL,  # tile habitat when max_dist is NULL
     method = c("fft", "direct"),  # smoothing method
     device = c("cuda", "cpu"),
-    dtype = c("float", "half"),  # use "half" on CUDA to save VRAM,
+    dtype = c("float", "half", "double"),  # use "half" on CUDA to save VRAM; "double" for UDs spanning many orders of magnitude
+    kernel = NULL,  # optional precomputed 2-D kernel matrix (fft only), e.g. ssf_kernel(); replaces alphas/shape
+    renormalise = TRUE,  # fft: divide by the kernel mass on valid cells (FALSE: plain convolution, NA as 0)
     ...
 ) {
   # torch is attached HERE (not at file top) so sourcing this file never loads it;
@@ -66,6 +68,13 @@ potential_GPU <- function(
   device <- rlang::arg_match(device)
   dtype  <- rlang::arg_match(dtype)
   method  <- rlang::arg_match(method)
+  
+  # a supplied kernel replaces the one built from alphas/shape (alphas unused)
+  if (!is.null(kernel)) {
+    if (method != "fft")
+      cli::cli_abort(c("x" = "A supplied {.arg kernel} needs {.code method = 'fft'}."))
+    alphas <- 1
+  }
   
   if (!all(as.numeric(alphas) > 0)) 
     cli::cli_abort(c("x" = "All values of {.arg alphas} must be {.code  > 0}"))
@@ -108,7 +117,10 @@ potential_GPU <- function(
   if (is.null(xy)) xy <- cov_xy
   
   # Choose torch dtype
-  torch_dtype <- if (dtype == "half" && device == "cuda") torch_half() else torch_float()
+  torch_dtype <- switch(dtype,
+                        half   = if (device == "cuda") torch_half() else torch_float(),
+                        float  = torch_float(),
+                        double = torch_double())
   
   # convert arguments to tensors (on target device)
   xy <-         if (inherits(xy, "torch_tensor"))        xy        else torch_tensor(as.matrix(xy),      device = device, dtype = torch_dtype)
@@ -134,26 +146,30 @@ potential_GPU <- function(
     
     # pre-allocate output: nrows × ncols × n_cov tensor
     smoothed_t <- torch::torch_zeros(c(nrows, ncols, n_cov),
-                                     device = device, dtype = torch::torch_float())
+                                     device = device, dtype = torch_dtype)
     
     # smooth each covariate FFT
     for (k in seq_len(n_cov)) {
       # reshape layer into 2D spatial grid 
       layer_vals <- cov_value[, k]$reshape(c(nrows, ncols))  # (nrows × ncols)
-      # build kernel for layer
-      krad_row <- .fft_kernel_radius(alpha = alpha_vec[k], shape = shape,
-                                     res = res_row, max_dist = max_dist, ...)
-      krad_col <- .fft_kernel_radius(alpha = alpha_vec[k], shape = shape,
-                                     res = res_col, max_dist = max_dist, ...)
-      kernel <- .build_fft_kernel_torch(alpha = alpha_vec[k], shape = shape, 
+      # build kernel for layer (or use the supplied one)
+      if (is.null(kernel)) {
+        krad_row <- .fft_kernel_radius(alpha = alpha_vec[k], shape = shape,
+                                       res = res_row, max_dist = max_dist, ...)
+        krad_col <- .fft_kernel_radius(alpha = alpha_vec[k], shape = shape,
+                                       res = res_col, max_dist = max_dist, ...)
+        kern <- .build_fft_kernel_torch(alpha = alpha_vec[k], shape = shape, 
                                         krad_row = krad_row, krad_col = krad_col,
                                         res_row = res_row, res_col = res_col,
-                                        device = device)
+                                        device = device, dtype = torch_dtype)
+      } else {
+        kern <- torch::torch_tensor(as.matrix(kernel), device = device, dtype = torch_dtype)
+      }
       # normalise kernel weight to sum to 1
-      kernel <- kernel / kernel$sum()
+      kern <- kern / kern$sum()
       # convolve
-      smoothed_t[, , k] <- .fft_smooth(x = layer_vals, kernel = kernel,
-                                       device = device) 
+      smoothed_t[, , k] <- .fft_smooth(x = layer_vals, kernel = kern,
+                                       device = device, renormalise = renormalise) 
     }
     
     # reshape & rename for output
@@ -295,7 +311,8 @@ potential_GPU <- function(
   }
   
   # to CPU for return
-  out <- as.array(out_h$to(device = "cpu", dtype = torch_float()))  # return float on CPU
+  out <- as.array(out_h$to(device = "cpu",  # return float (or double) on CPU
+                           dtype = if (dtype == "double") torch_double() else torch_float()))
   
   if (as_spatRaster) {
     terra::values(cov_value_copy) <- out
@@ -923,8 +940,11 @@ plot_decay <- function(object,
 # FFT kernel smoothing ---------------------------------------------------- ####
 
 # build 2D kernel densor for FFT convolution
+# kernel_fun: optional function of the distance grid (tensor) returning the kernel
+# weights (tensor), used instead of .apply_kernel_torch(alpha, shape); see ssf_kernel()
 .build_fft_kernel_torch <- function(alpha, shape, krad_row, krad_col, 
-                                    res_row, res_col, device) {
+                                    res_row, res_col, device,
+                                    dtype = torch::torch_float(), kernel_fun = NULL) {
   # kernel height/width (in pixels)  
   # double size and add 1 for centre
   kH <- 2L*krad_row + 1L 
@@ -932,16 +952,18 @@ plot_decay <- function(object,
   
   # kernel offset height/width in true units
   row_off <- torch::torch_tensor(seq(-krad_row, krad_row) * res_row,
-                                 device = device, dtype = torch::torch_float())
+                                 device = device, dtype = dtype)
   col_off <- torch::torch_tensor(seq(-krad_col, krad_col) * res_col,
-                                 device = device, dtype = torch::torch_float())
+                                 device = device, dtype = dtype)
   # calculate distance grid
   dist_grid <- torch::torch_sqrt(
     row_off$view(c(kH, 1L))$expand(c(kH, kW))^2 +  # row offset as 1 row
       col_off$view(c(1L, kW))$expand(c(kH, kW))^2)  # col offset as 1 column
+  # custom kernel of distance
+  if (!is.null(kernel_fun)) return(kernel_fun(dist_grid))
   # move alpha to correct device
   alpha_t <- torch::torch_tensor(as.numeric(alpha),
-                                 device = device, dtype = torch::torch_float())
+                                 device = device, dtype = dtype)
   # calculate kernel weight 
   w_flat <- .apply_kernel_torch(dist_grid$reshape(c(1L, kH * kW)),
                                 alpha_t, shape, vm = NULL, stabilise = FALSE)
@@ -959,9 +981,12 @@ plot_decay <- function(object,
 }
 
 # kernel smooth single covariate
-.fft_smooth <- function(x, kernel, device = "cuda") {
+.fft_smooth <- function(x, kernel, device = "cuda", renormalise = TRUE) {
   # x:      (nrows x ncols) tensor, already on `device`
-  # kernel: (k x k)         tensor, already on `device`
+  # kernel: (k x k)         tensor, already on `device`, same dtype as x
+  # renormalise: TRUE = num / den (kernel mass on valid cells; a smoother that is
+  #   unbiased near NA cells and edges); FALSE = num, the plain convolution with
+  #   NA cells as 0 (e.g. the Barnett & Moorcroft steady state, ud_from_beta())
   # Returns a (nrows x ncols) tensor with NA cells restored.
   
   nrows  <- x$size(1L)
@@ -983,14 +1008,14 @@ plot_decay <- function(object,
   # zero-pad to avoid circular aliasing
   pad_k <- torch_zeros(
     c(pad_rows, pad_cols),
-    device = device, dtype = torch_float())
+    device = device, dtype = x$dtype)
   
   fft_conv <- function(z) {
     
     # zero-pad to avoid circular aliasing
     pad_z <- torch_zeros(
       c(pad_rows, pad_cols),
-      device = device, dtype = torch_float())
+      device = device, dtype = x$dtype)
     
     pad_z[1:nrows, 1:ncols] <- z
     pad_k[1:k_rows, 1:k_cols] <- kernel
@@ -1014,6 +1039,7 @@ plot_decay <- function(object,
   }
   
   num <- fft_conv(x_filled)
+  if (!renormalise) return(num)
   den <- fft_conv(valid)
   
   torch_where(den$gt(0),
@@ -1021,6 +1047,64 @@ plot_decay <- function(object,
               torch_full_like(num, NaN))
 }
 
+
+# iSSF step kernel ------------------------------------------------------- ####
+#' 2-D step kernel of a fitted iSSF on a raster grid
+#'
+#' Radial density psi(r) = g(r) / (2 pi r), g the step-length mixture density
+#' (ssf_sl_mixture(), functions/ssf_fit.R), as mass per cell on the cell-offset
+#' grid out to the p_max quantile of g. Built with .build_fft_kernel_torch() on a
+#' grid of n_sub x n_sub sub-cells per cell (midpoint rule), summed to cells, so
+#' cells near the origin, where psi changes fast, are integrated rather than
+#' evaluated at their centre. psi is singular at r = 0 (and for shape < 1, g is
+#' too), so the centre cell gets the step mass within the disc of equal area,
+#' P(r <= sqrt(res_row * res_col / pi)), in closed form.
+#'
+#' @param mix      step-length mixture, data.frame weight, shape, scale
+#' @param res_row  cell height; @param res_col cell width (units of the steps)
+#' @param p_max    kernel radius = this quantile of the step lengths
+#' @param n_sub    sub-cells per cell side (odd; reduced if the fine grid gets
+#'                 bigger than max_fine, i.e. where the kernel spans many cells
+#'                 and sub-sampling no longer matters)
+#' @param max_krad radius cap in cells (row, col), e.g. raster dims - 1: offsets
+#'                 beyond the raster cannot contribute to the convolution
+#' @param max_fine max sub-cells per side of the fine grid (601: kernels wider than
+#'                 ~120 cells get n_sub = 1; vs 2001, < 0.03% of the mass moves)
+#' @param device   torch device for building the kernel
+#' @return matrix (2 krad_row + 1 x 2 krad_col + 1) summing to 1; attributes
+#'         r_q (step-length quantiles 0.5, 0.95, p_max) and n_sub (used)
+ssf_kernel <- function(mix, res_row, res_col, p_max = 0.999, n_sub = 5L,
+                       max_krad = c(Inf, Inf), max_fine = 601L, device = "cpu") {
+  r_q <- setNames(qssf_sl(c(0.5, 0.95, p_max), mix), c("q50", "q95", "q_max"))
+  # kernel radius in cells, out to the p_max quantile (and no wider than the raster)
+  krad_row <- as.integer(min(max(1, ceiling(r_q[["q_max"]] / res_row)), max_krad[1]))
+  krad_col <- as.integer(min(max(1, ceiling(r_q[["q_max"]] / res_col)), max_krad[2]))
+  # sub-cells per cell: odd (a sub-cell sits on each cell centre), capped for memory
+  n_sub <- as.integer(max(1, min(n_sub, floor(max_fine / (2 * max(krad_row, krad_col) + 1)))))
+  n_sub <- n_sub - (n_sub %% 2L == 0L)
+  res_fr <- res_row / n_sub
+  res_fc <- res_col / n_sub
+  # mass of a sub-cell: psi(r) x sub-cell area (r = 0 is replaced below)
+  sub_mass <- function(d) {
+    dd <- as.array(d$cpu())
+    torch::torch_tensor(dssf_sl(dd, mix) / (2 * pi * dd) * res_fr * res_fc,
+                        device = d$device, dtype = d$dtype)
+  }
+  fine <- .build_fft_kernel_torch(krad_row = krad_row * n_sub + (n_sub - 1L) %/% 2L,
+                                  krad_col = krad_col * n_sub + (n_sub - 1L) %/% 2L,
+                                  res_row = res_fr, res_col = res_fc, device = device,
+                                  dtype = torch::torch_double(), kernel_fun = sub_mass)
+  # sum the sub-cells of each cell
+  kH <- 2L * krad_row + 1L
+  kW <- 2L * krad_col + 1L
+  k  <- as.array(fine$view(c(kH, n_sub, kW, n_sub))$sum(dim = c(2L, 4L))$cpu())
+  # centre cell: step mass within the disc of the cell's area
+  k[krad_row + 1L, krad_col + 1L] <- pssf_sl(sqrt(res_row * res_col / pi), mix)
+  k <- k / sum(k)
+  attr(k, "r_q")   <- r_q
+  attr(k, "n_sub") <- n_sub
+  k
+}
 
 # alpha distance conversions
 # Kernel weight / distance conversion functions
@@ -1218,4 +1302,4 @@ dist_to_alpha <- function(dist, shape = c("exp", "gaus", "thresh", "lin", "inv",
   }
   
   invisible(choices[matched])
-}
+}
