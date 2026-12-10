@@ -12,6 +12,42 @@ jack_se <- function(x) {
   sqrt((n - 1) / n * sum((x - mean(x))^2))
 }
 
+#' Interval for a mean of a bounded quantity, built on a scale where it can't cross the bounds
+#'
+#' mean +/- z * se can fall outside the range of a bounded quantity (e.g. total
+#' variation < 0, affinity > 1). The interval is built on the logit scale of
+#' (lower, upper) if both bounds are finite, on the log scale of the distance to
+#' the single finite bound otherwise (delta method), and back-transformed; with
+#' no finite bound it is the usual mean +/- z * se. Near 0 for a [0, 1] quantity
+#' the logit interval is the log interval.
+#' @param mean,se estimate and its SE (vectors)
+#' @param lower,upper bounds of the quantity (vectors recycled; -Inf / Inf = none)
+#' @param z interval half-width in SEs (default 2, as in the plots)
+#' @return data.frame(lo, hi)
+ci_bounded <- function(mean, se, lower = -Inf, upper = Inf, z = 2) {
+  n  <- max(length(mean), length(se), length(lower), length(upper))
+  m  <- rep_len(mean, n); s <- rep_len(se, n)
+  l  <- rep_len(lower, n); u <- rep_len(upper, n)
+  lo <- m - z * s; hi <- m + z * s                           # unbounded
+  both <- is.finite(l) & is.finite(u)
+  only_l <- is.finite(l) & !is.finite(u)
+  only_u <- !is.finite(l) & is.finite(u)
+  # both bounds: logit of the position within (l, u)
+  p   <- (m - l) / (u - l)
+  eta <- qlogis(p); s_eta <- s / ((u - l) * p * (1 - p))
+  lo[both] <- (l + (u - l) * plogis(eta - z * s_eta))[both]
+  hi[both] <- (l + (u - l) * plogis(eta + z * s_eta))[both]
+  # one bound: log of the distance to it
+  lo[only_l] <- (l + (m - l) * exp(-z * s / (m - l)))[only_l]
+  hi[only_l] <- (l + (m - l) * exp( z * s / (m - l)))[only_l]
+  lo[only_u] <- (u - (u - m) * exp( z * s / (u - m)))[only_u]
+  hi[only_u] <- (u - (u - m) * exp(-z * s / (u - m)))[only_u]
+  # estimate on a bound (or NA transform): clamp the symmetric interval instead
+  bad <- !is.finite(lo) | !is.finite(hi)
+  lo[bad] <- pmax(m - z * s, l)[bad]; hi[bad] <- pmin(m + z * s, u)[bad]
+  data.frame(lo = lo, hi = hi)
+}
+
 #' Sort a track by ID/time and (re)compute per-ID step duration and length
 #' @param track data.frame with x, y, time, ID
 #' @param dt_units units for `dt` (default hours)

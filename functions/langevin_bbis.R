@@ -242,7 +242,10 @@ fit_langevin_bbis <- function(X, covlist, delta,
                               lower_sigma = 0.0001, 
                               cpp_path = "functions/compute_lik_grad_full.cpp", verpose = TRUE,
                               fixed_sampling = NULL,
-                              diagnostics = FALSE) {
+                              diagnostics = FALSE,
+                              eval_par = NULL) {
+  # eval_par: optional c(betas, sigma); its log-likelihood on the same bridges is
+  # returned as loglik_eval (e.g. to compare a re-fit with an earlier estimate)
   # define likelihood function to use
   if(isTRUE(fixed_sampling)){
     if(is.null(N)) stop("must define number of nodes 'N' if fixed_sampling = TRUE")
@@ -358,6 +361,12 @@ fit_langevin_bbis <- function(X, covlist, delta,
     }
   }
   
+  # compile the C++ kernel once into a shared cache, so the workers load the built
+  # library instead of each compiling it (simultaneous compiles can exhaust memory,
+  # e.g. on a laptop: "Error 1 occurred building shared library")
+  cpp_cache <- file.path(tempdir(), "bbis_cpp_cache")
+  Rcpp::sourceCpp(cpp_path, cacheDir = cpp_cache)
+  
   # Set up parallel cluster
   if(verpose) cat("Setting up parallel cluster with", ncores, "cores...\n")
   cl <- makeCluster(ncores)
@@ -366,18 +375,21 @@ fit_langevin_bbis <- function(X, covlist, delta,
   # Export variables to cluster
   if(fixed_sampling) {
     varlist <- c("X", "N", "M", "mu_x_all", "mu_y_all", 
-                 "chol_m", "covlist", "delta", "B", "P", "n_cov", "cpp_path")
+                 "chol_m", "covlist", "delta", "B", "P", "n_cov", "cpp_path", "cpp_cache")
   } else {
     varlist <- c("X",  "M", "covlist", "bilinearGradVec", "B", "P", 
-                 "times", "ID", "dt_max", "cpp_path")
+                 "times", "ID", "dt_max", "cpp_path", "cpp_cache")
   }
   clusterExport(cl, varlist = varlist, envir = environment())
   
   # Load required libraries on workers
-  clusterEvalQ(cl, {
+  # one worker at a time: sourceCpp() rewrites its cache index in cpp_cache on
+  # every call, so concurrent calls can read it half-written ("one node produced
+  # an error: empty (zero-byte) input file")
+  for (w in seq_along(cl)) clusterEvalQ(cl[w], {
     library(mvnfast)
     library(Rcpp)
-    sourceCpp(cpp_path)
+    sourceCpp(cpp_path, cacheDir = cpp_cache)  # built above: loaded, not recompiled
   })
   
   # Run optimization
@@ -411,6 +423,7 @@ fit_langevin_bbis <- function(X, covlist, delta,
   )
   
   t_elapsed <- Sys.time() - t_start
+  loglik_eval <- if (!is.null(eval_par)) -cached$fn(unname(eval_par)) else NA_real_
   
   # Stop cluster
   stopCluster(cl)
@@ -452,6 +465,7 @@ fit_langevin_bbis <- function(X, covlist, delta,
   # the optimised log-likelihood. Default diagnostics = FALSE leaves behaviour
   # (and the simulation study) unchanged.
   results$loglik <- -o$value
+  results$loglik_eval <- loglik_eval
   results$diagnostics <- NULL
   if (isTRUE(diagnostics) && !fixed_sampling) {
     gamma_hat <- sqrt(o$par[n_cov + 1])
@@ -498,20 +512,45 @@ fit_langevin_bbis <- function(X, covlist, delta,
 #' @param seed       base RNG seed; attempt k uses seed + k * 7919
 #' @param ncores     cores for the parallel likelihood
 #' @param init_sigma initial sigma (= gamma^2); e.g. Euler gamma2 in same units
-#' @param init_beta  initial betas (NULL = zeros)
+#' @param init_beta  initial betas (NULL = zeros), or a (named) list of starts:
+#'                   each is fitted with the same seeds (same bridges, so the
+#'                   log-likelihoods are comparable) and the converged fit with the
+#'                   highest log-likelihood is kept (the likelihood is not convex)
 #' @param max_retries number of retries after the first attempt
 #' @param diagnostics passed to fit_langevin_bbis()
-#' @return list(fit, n_attempts, converged, wall_secs)
+#' @param eval_par    passed to fit_langevin_bbis() (log-likelihood of these
+#'                    parameters on the same bridges, as fit$loglik_eval)
+#' @return list(fit, n_attempts, converged, wall_secs); with a list of starts also
+#'         start (name or index of the kept start) and start_values (objective of
+#'         each start's fit); wall_secs then sums over the starts
 fit_langevin_bbis_retry <- function(track, covlist, M, dt_max, dt_units = "hours",
                                     seed, ncores, init_sigma = 1, init_beta = NULL,
-                                    max_retries = 4L, diagnostics = TRUE) {
+                                    max_retries = 4L, diagnostics = TRUE,
+                                    eval_par = NULL) {
+  if (is.list(init_beta)) {
+    fits <- lapply(init_beta, function(b)
+      fit_langevin_bbis_retry(track, covlist, M = M, dt_max = dt_max, dt_units = dt_units,
+                              seed = seed, ncores = ncores, init_sigma = init_sigma,
+                              init_beta = b, max_retries = max_retries,
+                              diagnostics = diagnostics, eval_par = eval_par))
+    value <- vapply(fits, function(f) if (is.null(f$fit)) NA_real_ else f$fit$value, 0)
+    cand  <- which(is.finite(value) & vapply(fits, `[[`, TRUE, "converged"))
+    if (!length(cand)) cand <- which(is.finite(value))  # none converged: lowest objective
+    if (!length(cand)) return(fits[[1]])
+    i   <- cand[which.min(value[cand])]
+    out <- fits[[i]]
+    out$start        <- if (is.null(names(init_beta))) i else names(init_beta)[i]
+    out$start_values <- value
+    out$wall_secs    <- sum(vapply(fits, `[[`, 0, "wall_secs"))
+    return(out)
+  }
   best <- NULL; best_conv <- FALSE; attempt <- 0L; t0 <- Sys.time()
   repeat {
     set.seed(seed + attempt * 7919L)               # fresh bridges each attempt
     res <- tryCatch(
       fit_langevin_bbis(track, covlist, M = M, dt_max = dt_max, dt_units = dt_units,
                         ncores = ncores, init_beta = init_beta, init_sigma = init_sigma,
-                        fixed_sampling = FALSE, diagnostics = diagnostics,
+                        fixed_sampling = FALSE, diagnostics = diagnostics, eval_par = eval_par,
                         verpose = FALSE),
       error = function(e) { message("  BBIS attempt failed: ", conditionMessage(e)); e })
     if (!inherits(res, "error")) {
@@ -546,4 +585,4 @@ ess_summary <- function(ess_df) {
     ess_frac_p05  = as.numeric(stats::quantile(b$ess_frac, 0.05)),
     frac_ess_lt10 = mean(b$ess_frac < 0.10),          # share of near-degenerate steps
     N_mean = mean(b$N), N_max = max(b$N), n_bridge_steps = nrow(b))
-}
+}
