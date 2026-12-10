@@ -9,6 +9,10 @@ bilinearGradVec <- function(loc_mat, cov_list) {
   iy <- findInterval(loc_mat[,2], y_grid)
   
   valid <- ix > 0 & ix < length(x_grid) & iy > 0 & iy < length(y_grid)
+  # rows outside the grid stay NA: index a valid cell for them (values unused);
+  # otherwise ix + 1 / iy + 1 can run past the matrix and error
+  ix[!valid] <- 1L
+  iy[!valid] <- 1L
   
   x1 <- x_grid[ix]
   x2 <- x_grid[ix + 1]

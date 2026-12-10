@@ -18,3 +18,20 @@ spatRast_to_covlist <- function(rast) {
   covlist
 }
 
+
+#' covlist_to_spatRast (inverse of spatRast_to_covlist)
+#'
+#' @param covlist list of list(x, y, z) covariates (z[i, j] at x[i], y[j])
+#' @param crs     CRS of the grid (default "local": planar, unit-free)
+#'
+#' @return SpatRaster, one layer per covariate (names kept)
+#'
+#' @export
+covlist_to_spatRast <- function(covlist, crs = "local") {
+  r <- terra::rast(lapply(covlist, function(cv) {
+    terra::rast(cbind(expand.grid(x = cv$x, y = cv$y), z = as.vector(cv$z)),
+                type = "xyz", crs = crs)
+  }))
+  if (!is.null(names(covlist))) names(r) <- names(covlist)
+  r
+}
