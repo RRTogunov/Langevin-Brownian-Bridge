@@ -51,11 +51,14 @@ dodge       <- 0.4
 make_path(results_dir)
 
 # Sim 1: varying delta_t, fixed number of observations -------------------- ####
-# as Tmax grows the fix spacing grows with it (same n_obs); x-axis is Tmax in days
+# as Tmax grows the fix spacing grows with it (same n_obs); x-axis shows both:
+# Tmax in days (top line) and delta (time between observations) in hours (bottom line)
 # change titles
 pp_s1 <- read.csv(file.path(sim_result_dir, "varying_thin_estimates.csv")) %>%
   to_long() %>%
-  mutate(x = floor(Tmax / 24))
+  mutate(x = reorder(paste0(floor(Tmax / 24), "\n", delta), Tmax))
+# stacked axis title matching the stacked tick labels
+s1_xlab <- expression(atop(T[max] ~ "(days)", Delta[t] ~ "(hours)"))
 
 # generate plot
 p_s1 <- ggplot(pp_s1, aes(factor(x), estimate, colour = method, fill = method)) +
@@ -64,11 +67,16 @@ p_s1 <- ggplot(pp_s1, aes(factor(x), estimate, colour = method, fill = method)) 
                outlier.stroke = 0.3,
                linewidth = 0.3,
                position = position_dodge(width = 0.8)) +
-  geom_hline(aes(yintercept = true), linetype = "dashed", colour = "#C43733") +   # truth
+  # reference line
+  geom_hline(aes(yintercept = true, linetype = "True\nvalue"), colour = "#C43733") +   # truth
+  scale_linetype_manual(name = NULL, values = c("True\nvalue" = "dashed")) +
+  guides(colour   = guide_legend(order = 1),  # method legend above truth line
+         fill     = guide_legend(order = 1),
+         linetype = guide_legend(order = 2, override.aes = list(colour = "#C43733"))) +
   scale_colour_viridis_d(end = 0.45) +
   scale_fill_viridis_d(end = 0.45) +
   facet_wrap(~ par, scales = "free_y", labeller = label_parsed) +
-  labs(x = expression(T[max] ~ "(days)"), y = "Estimate",
+  labs(x = s1_xlab, y = "Estimate",
        colour = "Method", fill = "Method") +
   theme_bw()
 # p_s1
@@ -77,23 +85,32 @@ p_s1 <- ggplot(pp_s1, aes(factor(x), estimate, colour = method, fill = method)) 
 ggsave(out("sim_vary_Tmax.png"), p_s1, width = 7, height = 4); #browseURL(out("sim_vary_Tmax.png"))
 
 # Sim 2: varying delta_t, fixed maximum time ------------------------------ ####
-# Tmax fixed, so coarser delta means fewer fixes; x-axis is delta in hours
+# Tmax fixed, so coarser delta means fewer fixes; x-axis shows both:
+# delta in hours (top line) and number of observations, Tmax / delta (bottom line)
 # change titles
 pp_s2 <- read.csv(file.path(sim_result_dir, "varying_thin_estimates_fixed_Tmax.csv")) %>%
-  to_long()
+  to_long() %>% 
+  mutate(x = reorder(paste0(delta, "\n", label_comma()(Tmax / delta)), delta))
+# stacked axis title matching the stacked tick labels
+s2_xlab <- expression(atop(Delta[t] ~ "(hours)", "Number of observations"))
 
 # generate plot
-p_s2 <- ggplot(pp_s2, aes(factor(delta), estimate, colour = method, fill = method)) +
+p_s2 <- ggplot(pp_s2, aes(factor(x), estimate, colour = method, fill = method)) +
   geom_hline(yintercept = 0, linewidth = 0.3, colour = "black") +  # zero line
   geom_boxplot(outlier.size = 0.3, alpha = 0.4,
                outlier.stroke = 0.3,
                linewidth = 0.3,
                position = position_dodge(width = 0.8)) +
-  geom_hline(aes(yintercept = true), linetype = "dashed", colour = "#C43733") +   # truth
+  # reference line
+  geom_hline(aes(yintercept = true, linetype = "True\nvalue"), colour = "#C43733") +   # truth
+  scale_linetype_manual(name = NULL, values = c("True\nvalue" = "dashed")) +
+  guides(colour   = guide_legend(order = 1),  # method legend above truth line
+         fill     = guide_legend(order = 1),
+         linetype = guide_legend(order = 2, override.aes = list(colour = "#C43733"))) +
   scale_colour_viridis_d(end = 0.45) +
   scale_fill_viridis_d(end = 0.45) +
   facet_wrap(~ par, scales = "free_y", labeller = label_parsed) +
-  labs(x = expression(Delta[t] ~ "(hours)"), y = "Estimate",
+  labs(x = s2_xlab, y = "Estimate",
        colour = "Method", fill = "Method") +
   theme_bw()
 # p_s2
@@ -119,23 +136,33 @@ p_s3 <- ggplot(pp_s3, aes(factor(M), estimate, colour = method, fill = method)) 
                alpha = 0.4) +
   scale_colour_viridis_d(end = 0.45) +
   scale_fill_viridis_d(end = 0.45) +
-  geom_hline(aes(yintercept = true), linetype = "dashed", colour = "#C43733") +   # truth
+  # reference line
+  geom_hline(aes(yintercept = true, linetype = "True\nvalue"), colour = "#C43733") +   # truth
+  scale_linetype_manual(name = NULL, values = c("True\nvalue" = "dashed")) +
+  guides(colour   = guide_legend(order = 1),  # method legend above truth line
+         fill     = guide_legend(order = 1),
+         linetype = guide_legend(order = 2, override.aes = list(colour = "#C43733"))) +
   facet_wrap(~ par, scales = "free_y", labeller = label_parsed) +
   labs(x = "M (number of bridges)", y = "Estimate",
        colour = "Method", fill = "Method") +
   theme_bw()
-# p_s3
+p_s3
 
 # save
 ggsave(out("sim_vary_M.png"), p_s3, width = 7, height = 4); #browseURL(out("sim_vary_M.png"))
 
 # Sim 4: varying number of nodes per bridge (N) --------------------------- ####
-# more nodes = finer discretisation of each bridge; BBIS-only. x-axis is N.
+# more nodes = finer discretisation of each bridge; BBIS-only. x-axis shows both:
+# time between nodes in min (top line) and N, nodes per bridge (bottom line)
 # change titles
 pp_s4 <- read.csv(file.path(sim_result_dir, "varying_N_estimates.csv")) %>%
   to_long() %>% 
-  mutate(N = ifelse(method == "DGE", N, "NA"))
-pp_s4$N <- factor(pp_s4$N, unique(pp_s4$N)[c(1, 8:2)])
+  mutate(N = reorder(ifelse(method == "DGE", 
+                            paste0(delta * 60 / (N + 1), "\n", N),  # node spacing (min) & N
+                            "NA"),
+                     ifelse(method == "DGE", N, -Inf)))  # order: NA, then increasing N
+# stacked axis title matching the stacked tick labels
+s4_xlab <- expression(atop("Time between nodes (min)", "N (nodes per bridge)"))
 
 # generate plot
 p_s4 <- ggplot(pp_s4, aes(factor(N), estimate, colour = method, fill = method)) +
@@ -147,9 +174,15 @@ p_s4 <- ggplot(pp_s4, aes(factor(N), estimate, colour = method, fill = method)) 
                alpha = 0.4) +
   scale_colour_viridis_d(end = 0.45) +
   scale_fill_viridis_d(end = 0.45) +
-  geom_hline(aes(yintercept = true), linetype = "dashed", colour = "#C43733") +   # truth
+  # reference line
+  geom_hline(aes(yintercept = true, linetype = "True\nvalue"), colour = "#C43733") +   # truth
+  scale_linetype_manual(name = NULL, values = c("True\nvalue" = "dashed")) +
+  guides(colour   = guide_legend(order = 1),  # method legend above truth line
+         fill     = guide_legend(order = 1),
+         linetype = guide_legend(order = 2, override.aes = list(colour = "#C43733"))) +
   facet_wrap(~ par, scales = "free_y", labeller = label_parsed) +
-  labs(x = "N (nodes per bridge)", y = "Estimate",
+  # labs(x = "N (nodes per bridge)", y = "Estimate",
+  labs(x = s4_xlab, y = "Estimate",
        colour = "Method", fill = "Method") +
   theme_bw()
 # p_s4
@@ -184,22 +217,25 @@ ggsave(out("sim_vary_N.png"), p_s4, width = 7, height = 4); #browseURL(out("sim_
 
 # compute time plots
 {
+  # "Simulation study I: Varied time span"
   pp_comp1 <- ggplot(filter(pp_s1, method == "DGE"), 
-         aes(x = factor(Tmax/365), y = dt.1)) + 
+         aes(x = factor(x), y = dt.1)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
                  linewidth = 0.3, fill = "gray") + 
     # geom_text(data = pp_s1_sum,
     #           aes(y = Inf, label = sprintf("%s s", mean_dt)),
     #           vjust = 1) + 
-    labs(x = expression(T[max] ~ "(years)"), y = "Time (seconds)")
+    labs(x = s1_xlab, y = "Time (seconds)")
+  # "Simulation study II: Varied time scale")
   pp_comp2 <- ggplot(filter(pp_s2, method == "DGE"), 
-         aes(x = factor(delta), y = dt.1)) + 
+         aes(x = factor(x), y = dt.1)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
                  linewidth = 0.3, fill = "gray") + 
     # geom_text(data = pp_s2_sum,
     #           aes(y = Inf, label = sprintf("%s s", mean_dt)),
     #           vjust = 1) + 
-    labs(x = expression(Delta[t] ~ "(hours)"), y = "Time (seconds)")
+    labs(x = s2_xlab, y = "Time (seconds)")
+  # "Convergence analysis I: Varied number of bridges") 
   pp_comp3 <- ggplot(filter(pp_s3, method == "DGE"), 
          aes(x = factor(M), y = dt.1)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
@@ -207,7 +243,8 @@ ggsave(out("sim_vary_N.png"), p_s4, width = 7, height = 4); #browseURL(out("sim_
     # geom_text(data = pp_s3_sum,
     #           aes(y = Inf, label = sprintf("%s s", mean_dt)),
     #           vjust = 1) + 
-    labs(x = "M (number of bridges)", y = "Time (seconds)") 
+    labs(x = "M (number of bridges)", y = "Time (seconds)")
+  # "Convergence analysis II: Varied number of nodes")
   pp_comp4 <- ggplot(filter(pp_s4, method == "DGE"), 
          aes(x = factor(N), y = dt.1)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
@@ -215,27 +252,27 @@ ggsave(out("sim_vary_N.png"), p_s4, width = 7, height = 4); #browseURL(out("sim_
     # geom_text(data = pp_s4_sum,
     #           aes(y = Inf, label = sprintf("%s s", mean_dt)),
     #           vjust = 1) + 
-    labs(x = "N (number of nodes)", y = "Time (seconds)") 
+    labs(x = s4_xlab, y = "Time (seconds)") 
   }
 
 # compute iteration plots
 {
   pp_itr1 <- ggplot(filter(pp_s1, method == "DGE"), 
-                     aes(x = factor(Tmax/365), y = iterations)) + 
+                     aes(x = factor(x), y = iterations)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
                  linewidth = 0.3, fill = "gray") + 
     # geom_text(data = pp_s1_sum,
     #           aes(y = Inf, label = mean_it),
     #           vjust = 1) + 
-    labs(x = expression(T[max] ~ "(years)"), y = "Iterations") 
+    labs(x = s1_xlab, y = "Iterations") 
   pp_itr2 <- ggplot(filter(pp_s2, method == "DGE"), 
-                     aes(x = factor(delta), y = iterations)) + 
+                     aes(x = factor(x), y = iterations)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
                  linewidth = 0.3, fill = "gray") + 
     # geom_text(data = pp_s2_sum,
     #           aes(y = Inf, label = mean_it),
     #           vjust = 1) + 
-    labs(x = expression(Delta[t] ~ "(hours)"), y = "Iterations")
+    labs(x = s2_xlab, y = "Iterations")
   pp_itr3 <- ggplot(filter(pp_s3, method == "DGE"), 
                      aes(x = factor(M), y = iterations)) + 
     geom_boxplot(outlier.size = 0.3, outlier.stroke = 0.3,
@@ -251,16 +288,27 @@ ggsave(out("sim_vary_N.png"), p_s4, width = 7, height = 4); #browseURL(out("sim_
     # geom_text(data = pp_s4_sum,
     #           aes(y = Inf, label = mean_it),
     #           vjust = 1) + 
-    labs(x = "N (number of nodes)", y = "Iterations") 
+    labs(x = s4_xlab, y = "Iterations") 
 }
 
+# # combine
+# compute_plot <- (((pp_comp1 + labs(x = NULL) | pp_comp2 + labs(y = NULL, x = NULL) | pp_comp3 + labs(y = NULL, x = NULL) | pp_comp4 + labs(y = NULL, x = NULL) ) /
+# (pp_itr1 | pp_itr2 + labs(y = NULL) | pp_itr3 + labs(y = NULL) | pp_itr4 + labs(y = NULL))) &
+#   scale_y_log10(labels = label_number()) &
+#   theme_bw())  + 
+#   patchwork::plot_layout(axes = "collect") + 
+# patchwork::plot_annotation(tag_levels = "a", tag_suffix = ")")
 # combine
-compute_plot <- (((pp_comp1 + labs(x = NULL) | pp_comp2 + labs(y = NULL, x = NULL) | pp_comp3 + labs(y = NULL, x = NULL) | pp_comp4 + labs(y = NULL, x = NULL) ) /
-(pp_itr1 | pp_itr2 + labs(y = NULL) | pp_itr3 + labs(y = NULL) | pp_itr4 + labs(y = NULL))) &
-  scale_y_log10(labels = label_number()) &
-  theme_bw())  + 
-  patchwork::plot_layout(axes = "collect") + 
-patchwork::plot_annotation(tag_levels = "a", tag_suffix = ")")
+compute_plot <- (((pp_comp1 + labs(x = NULL, title = "Sim. I: Time span") |
+                     pp_comp2 + labs(y = NULL, x = NULL, title = "Sim. II: Time scale") |
+                     pp_comp3 + labs(y = NULL, x = NULL, title = "Conv. I: No. of bridges") |
+                     pp_comp4 + labs(y = NULL, x = NULL, title = "Conv. II: No. of nodes")) /
+                    (pp_itr1 | pp_itr2 + labs(y = NULL) | pp_itr3 + labs(y = NULL) | pp_itr4 + labs(y = NULL))) &
+                   scale_y_log10(labels = label_number()) &
+                   theme_bw() &
+                   theme(plot.title = element_text(hjust = 0.5, size = 12))) +
+  patchwork::plot_layout(axes = "collect") +
+  patchwork::plot_annotation(tag_levels = "a", tag_suffix = ")")
 
 # save
 ggsave(out("sim_compute.png"), compute_plot, 
@@ -402,8 +450,11 @@ cov_panel <- function(i) {
   # legend.key.height = unit(0.5, "lines"))
 }
 
+panel_border <- theme(panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5))
+
 # Panel 1: raw covs 
-p_covs <- cov_panel(1) / cov_panel(2) / cov_panel(3)
+p_covs <- (cov_panel(1) / cov_panel(2) / cov_panel(3)) & panel_border
+
 
 # Panel 2: UD background with the track drawn at fine resolution
 p_track <- ggplot(filter(tracks_full, # %>% slice(1:1000), 
@@ -439,7 +490,7 @@ p_track_seg <- ggplot(tracks_start, aes(x, y)) +
   scale_linewidth_discrete(range = c(0.4, 1.6), name = expression(Delta[t])) +
   # geom_point(data = tibble(x = 0, y = 0), size = 2.5) +
   coord_equal(expand = FALSE) +
-  theme_void(base_size = 8) + 
+  theme_void(base_size = 10) + 
   theme(plot.margin = margin(0,4,0,4),
         axis.title = element_blank(),
         panel.grid = element_blank())
@@ -448,11 +499,9 @@ p_track_seg <- ggplot(tracks_start, aes(x, y)) +
 p_example <- (wrap_elements(p_covs) | p_track | p_track_seg) +
   plot_layout(widths = c(0.76, 2, 1.96)) +
   plot_annotation(tag_levels = "a", tag_suffix = ")") &
-  theme(plot.tag = element_text(size = 10))  # same tag size on wrapped a) as b), c)
-
+  theme(plot.tag = element_text(size = 12),
+        panel.border = element_rect(colour = "red")) &   # same tag size on wrapped a) as b), c)
+  panel_border
 # save
 ggsave(out("example_track.png"), 
        p_example, width = 8, height = 3.25); browseURL(out("example_track.png"))
-
-# TODO: if the right panel is too busy, add a cropped inset of a sub-region
-# as a 3rd panel via patchwork::inset_element()
