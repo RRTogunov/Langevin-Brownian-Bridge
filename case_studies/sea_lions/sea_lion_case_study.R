@@ -1,662 +1,393 @@
-# Case study
-# prep workspace ####
-library(here)
-library(mvnfast)
-library(parallel)
-library(terra)
-library(dplyr)
-library(tidyterra)
-library(ggplot2)
-# library(Rhabit)
-# library(raster)
-# custom functions
-source(here("functions/utility_functions.R"))
+# prep workspace ---------------------------------------------------------- ####
+source(here::here("functions/utility_functions.R"))
 sourceDir("functions")
+load_lib(here, dplyr, mvnfast, parallel, terra, ggplot2, viridis, RColorBrewer, tidyr)
 
-####################
-## Prepare tracks ##
-####################
-# Load regularised track (from SSLpreprocessing.R)
-tracks <- read.csv(here("case_studies/sea_lions/SSLpreddat.csv"))
-ID <- as.integer(tracks$ID)
-times <- as.POSIXct(tracks$time)
-times <- as.numeric(times)
-times <- (times-min(times))/3600
-X <- matrix(c(tracks$x, tracks$y)/1000, ncol=2) # convert to km
+# define case study directories
+path_case_study <- "case_studies/sea_lions"
+path_results <- "case_studies/sea_lions/results"
+path_figures <- "case_studies/sea_lions/figures"
 
-#####################
-## Load covariates ##
-#####################
-hbfull <- rast(here("case_studies/sea_lions/aleut_habitat.grd"))
-covlist0 <- list(bathy = hbfull$bathy,
-                 slope = hbfull$slope,
-                 d2site = hbfull$d2site,
-                 d2shelf = hbfull$d2shelf)
+# Prepare data ------------------------------------------------------------ ####
 
-# Convert to km
-for(i in 1:length(covlist0)) {
-  ext(covlist0[[i]]) <- ext(c(xmin(covlist0[[i]]), xmax(covlist0[[i]]), 
-                                    ymin(covlist0[[i]]), ymax(covlist0[[i]]))/1000)
-  crs(covlist0[[i]]) <- gsub("units=m", "units=km", crs(covlist0[[i]], proj=TRUE))
-}
+# import data 
+hbfull <- rast(here(path_case_study, "aleut_habitat.grd"))
+tracks <- read.csv(here(path_case_study, "SSLpreddat.csv")) %>% 
+  mutate(time = as.POSIXct(time)) %>% 
+  vect(geom = c("x","y"), crs = crs(hbfull))
 
-ncov <- length(covlist0)
-# Resample covariates to the same grid
-for(i in 2:ncov)
-  covlist0[[i]] <- resample(covlist0[[i]],covlist0[[1]])
+# Change the resolution and extent from m to km
+crs <- gsub("units=m","units=km",crs(hbfull, T))
+r <- rast(nrows = nrow(hbfull), ncols = ncol(hbfull),
+          ext = as.vector(ext(hbfull))/1000,
+          crs = crs) # define template raster
 
-rasterToRhabit <- function(cov) {
-  # Extract limits and resolution from raster
-  lim <- as.vector(ext(cov))
-  res <- res(cov)
-  # Define x and y grids
-  xgrid <- seq(lim[1] + res[1]/2, lim[2] - res[1]/2, by=res[1])
-  ygrid <- seq(lim[3] + res[2]/2, lim[4] - res[2]/2, by=res[2])
-  
-  # Put covariate values in the right matrix format
-  z <- t(apply(as.matrix(cov, wide = TRUE),2,rev))
-  
-  return(list(x = xgrid, y = ygrid, z = z))
-}
+# standardise projections
+hbfull <- project(hbfull, r)     # transform raster
+tracks <- project(tracks, r) %>% # transform tracks
+  as.data.frame(geom = "XY")
 
-covlist <- lapply(covlist0, rasterToRhabit)
+# drop distance to shelf due to colliniarity with distance to SSL sites
+hbfull <- hbfull[[c("bathy", "slope", "d2site")]]
 
+# fit Langevin BBIS - single fit ------------------------------------------ ####
+ncores <- 10
+M <- 25
+dt_max <- 0.01
 
+# quick single fit
+out <- fit_langevin_bbis(tracks, hbfull, 
+                         M = M,
+                         dt_max = dt_max, 
+                         dt_units = "hours",
+                         ncores = ncores, 
+                         fixed_sampling = FALSE) 
 
-# Evaluate covariate gradients at observed locations
-gradarray <- bilinearGradArray(locs = X, cov_list = covlist)
+# fit Langevin BBIS - dt_max & M refits ----------------------------------- ####
+# define fitting criteria
+ncores <- 10
+Ms <- c(25, 50, 100)
+deltas <- exp(seq(log(0.01), log(25), length.out = 30))
+nrefits <- 10
 
-
-ncores = detectCores()-1
+# number of pars 
+npar <- nlyr(hbfull) + 1
+# add 1 column to track dt_max
+params <- matrix(NA, ncol = npar + 2, nrow = nrefits * length(deltas))
 
 
-
-#calculates likelihood and gradient of using the brownian bridge Langevin likelihood approximation
-lik_grad <- function(par, cl){
-  #number of beta parameters
-  p <- length(par) - 1L
-  
-  gamma <- sqrt(par[p + 1L])
-
-  #compute likelihood and gradient contribution between two observations 
-  compute <- function(i){
-    if (ID[i] != ID[i + 1]) return(rep(0, p + 2L))
-    
-    N     <- ceiling((times[i + 1] - times[i]) / delta_max)
-    #N = max(2, N)
-    delta <- (times[i + 1] - times[i])
-    
-    if (N == 1L) {
-      ## --- Maruyama one-step shortcut; no IS, no C++ ---
-      ## increment
-      y <- c(X[i + 1, 1] - X[i, 1],
-             X[i + 1, 2] - X[i, 2])
+for (M in Ms){  
+  for (k in 1:length(deltas)) {  
+    for (i in 1:nrefits) {  
+      delta_max <- deltas[k]
       
-      ## gradients at the start location; bilinearGradVec returns (p, n_obs, 2)
-      G_arr <- bilinearGradVec(matrix(X[i, ], nrow = 1), covlist)
-      ## make a 2 x p with rows (df/dx, df/dy)
-      G_i <- t(drop(G_arr[, 1, ]))  # 2 x p
+      print(sprintf("Fitting M = %s, delta_max = %.4f, refit = %s",M, delta_max, i))
+      # fit
+      out <- fit_langevin_bbis(tracks, hbfull, 
+                               M = M,
+                               dt_max = delta_max, 
+                               dt_units = "hours",
+                               ncores = ncores, 
+                               fixed_sampling = FALSE) 
+      # store outputs (par + delta_max)
+      params[(k - 1L) * nrefits + i, ] <- c(out$par, delta_max, as.numeric(out$time, units = "secs"))
       
-      ## if any NA/Inf (e.g., boundary), skip this segment consistently
-      if (!all(is.finite(G_i))){
-        print("inf")
-        return(rep(0, p + 2L))
-      }
       
-      beta <- par[1:p]
-      s    <- gamma^2
-      
-      mu <- as.vector((delta * s / 2) * (G_i %*% beta))  # length 2
-      e  <- y - mu
-      
-      ## log-likelihood for d=2, Σ = δ s I_2
-      loglike_i <- -log(2 * pi) - log(delta * s) - sum(e * e) / (2 * delta * s)
-      
-      ## scores: wrt beta and s (= gamma^2)
-      g_beta <- 0.5 * as.numeric(crossprod(G_i, e))  # p-vector
-      g_s    <- -1 / s + (sum(e * e)) / (2 * delta * s^2) + as.numeric(t(e) %*% (G_i %*% beta)) / (2 * s)
-      
-      if (!is.finite(loglike_i) || !all(is.finite(g_beta)) || !is.finite(g_s)) {
-        return(rep(0, p + 2L))
-      }
-      return(c(loglike_i, -g_beta, -g_s))
     }
-    
-    
-    # brownian bridge endpoints (same construction you had)
-    mu_x <- rep(X[i, 1], each = N) + 1:N * rep((X[i + 1, 1] - X[i, 1]), each = N) / (N + 1)
-    mu_y <- rep(X[i, 2], each = N) + 1:N * rep((X[i + 1, 2] - X[i, 2]), each = N) / (N + 1)
-    
-    #scaled bridges
-    x_samples <- sweep(B[[i]][1, 1:M, 1:N] * gamma, 2, mu_x, "+")
-    y_samples <- sweep(B[[i]][2, 1:M, 1:N] * gamma, 2, mu_y, "+")
-    
-    #bridge contribtution to likelihood
-    l_k <- P[i, 1:M]  + log(gamma)*(2 * N)
-    
-    #bridges with endpoints
-    full_x <- cbind(X[i, 1], x_samples, X[i + 1, 1])
-    full_y <- cbind(X[i, 2], y_samples, X[i + 1, 2])
-    
-    #likelihood and gradient calculationsusing a c++ function
-    res_mat <- compute_log_lik_grad_full_cpp(full_x, full_y, l_k, X, i, par, delta, N, covlist)
-    
-    logw <- res_mat[1, ]
-    a    <- max(logw)
-    w    <- exp(logw - a)
-    Wsum <- sum(w)
-    if (!is.finite(Wsum) || Wsum <= 0) return(rep(0, p + 2L))
-    
-    loglike_i <- a + log(Wsum) - log(M)
-    
-    norm_w <- w / Wsum
-    
-    g_beta <- numeric(p)
-    for (j in 1:p) {
-      g_beta[j] <- -sum(res_mat[1 + j, ] * norm_w) / 2
-    }
-    
-    g_s <- -sum(res_mat[p + 2L, ] * norm_w)
-    
-    c(loglike_i, g_beta, g_s)
-    
-    
   }
-  
-  #likelihood and gradient between all observations
-  results_list <- parLapply(cl, 1:(nrow(X) - 1L), compute)
-
-  res_mat <- do.call(rbind, results_list)  
-  
-  l_sum      <- sum(res_mat[, 1], na.rm = TRUE)
-  g_betasum  <- colSums(res_mat[, 2:(p + 1L), drop = FALSE], na.rm = TRUE)
-  g_ssum     <- sum(res_mat[, p + 2L], na.rm = TRUE)
-  
-  if (!is.finite(l_sum)) {
-    return(list(l = 1e10, g = rep(0, p + 1L)))
-  }
-  list(l = -l_sum, g = c(g_betasum, g_ssum))
+  # convert to data.frame 
+  as.data.frame(params) %>% 
+    # update names 
+    setNames(c(paste0("beta", seq_len(npar - 1L)), "gammasq", "delta_max", "time")) %>% 
+    # save
+    save(file =
+           sprintf("%s/sea_lion_deltamax_studyM=%s.Rda",
+                   path_results, M))
 }
 
+# generate summary plots -------------------------------------------------- ####
+load_lib(ggplot2, dplyr, tidyr, patchwork, scales)
 
-#cached function that stores the likelihood and gradient for the last parameters used
-make_lik_grad_cached <- function(cl) {
-  last_par <- NULL
-  last_res <- NULL
-  
-  eval_lik_grad <- function(par) {
-    # recompute only if par changed
-    if (is.null(last_par) || length(par) != length(last_par) || any(par != last_par)) {
-      last_par <<- par
-      last_res <<- lik_grad(par, cl)  # one expensive call
-    }
-    last_res
-  }
-  
-  fn <- function(par) {
-    eval_lik_grad(par)$l  # return likelihood
-  }
-  
-  gr <- function(par) {
-    eval_lik_grad(par)$g  # return gradient
-  }
-  
-  list(fn = fn, gr = gr)
-}
+# import estimates
+objs <- load(here(path_results, "sea_lion_deltamax_studyM=25.Rda"))
+df25 <- get(objs)
 
-wrapped <- make_lik_grad_cached(cl)
+objs <- load(here(path_results, "sea_lion_deltamax_studyM=50.Rda"))
+df50 <- get(objs)
 
+objs <- load(here(path_results, "sea_lion_deltamax_studyM=100.Rda"))
+df100 <- get(objs)
 
-
-#sea lion estimates on grid using M=25 bridges
-M = 25
-deltas = exp(seq(log(0.01), log(25), length.out = 30))
-params = matrix(NA, ncol = 6, nrow = 10*length(deltas))
-for (k in 1:length(deltas)) {
-  for (d in 1:10) {
-    delta_max = deltas[k]
-    
-    #brownian bridge array
-    B <- list()
-    #importance sampling wights
-    P <- array(data = NA, c(nrow(X)-1,M))
-    #generating bridges
-    for (i in 1:(nrow(X)-1)) {
-    if(ID[i] == ID[i+1]){
-      N = ceiling((times[i+1] - times[i])/delta_max)
-      #N = max(2, N)
-      if(N != 1){
-        delta = (times[i+1] - times[i])
-        
-        #brownian bridge covariance matrix
-        sigma_matrix <- delta * outer(1 - 1:N/(N+1), 1:N/(N+1))
-        sigma_matrix <- lower.tri(sigma_matrix, TRUE) * sigma_matrix +
-          t(lower.tri(sigma_matrix) * sigma_matrix)
-        chol_m = (chol(sigma_matrix))
-        
-        
-        chol_m <- chol(sigma_matrix)
-        
-        b <- array(data = NA, c(2, M, N))
-        
-        
-        # Generate all M sample tracks at once
-        b[1, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-        b[2, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-        
-        B[[i]] = b
-        
-        P[i, 1:M] = -mvnfast::dmvn(b[1, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE) -
-          mvnfast::dmvn(b[2, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE)
-      }
-      
-      
-    } 
-  }
-    
-    #using paralellized and vectorized likelihood in optim
-    cl <- makeCluster(ncores)
-    
-    clusterExport(cl, varlist = c("X",  "M",
-                                  "covlist", "bilinearGradVec", "B", "P", 
-                                  "times", "ID", "delta_max"), envir = environment())
-    clusterEvalQ(cl, library(mvnfast))
-    cpp_path <- here("compute_lik_grad_full.cpp")
-    
-    # export the variable cpp_path (the name as a string)
-    clusterExport(cl, varlist = "cpp_path")
-    
-    # load Rcpp and source the file on all workers
-    clusterEvalQ(cl, {
-      library(Rcpp)
-      sourceCpp(cpp_path)
-    })
-    
-    
-    
-    t = Sys.time()
-    o = optim(par = c(0,0,0,0,1), fn = function(x) lik_grad(x, cl)$l, gr = function(x) lik_grad(x, cl)$g, method = "L-BFGS-B", lower = c(-Inf, -Inf,-Inf, -Inf, 0.0001))
-    t = Sys.time()-t
-    stopCluster(cl)
-    o
-    print(t)
-    
-    params[(k-1)*10 + d, ] = c(o$par, delta_max)
-    print(d)
-  }
-  df25 = data.frame(beta1 = params[,1], beta2 = params[,2], beta3 = params[,3], beta4 = params[,4], gammasq = params[,5],delta_max = params[,6])
-  
-  save(df, file = "sea_lion_deltamax_studyM=25.Rda")
-  
-}
-
-
-#sea lion estimates on grid using M=50 bridges
-M = 50
-deltas = exp(seq(log(0.01), log(25), length.out = 30))
-params = matrix(NA, ncol = 6, nrow = 10*length(deltas))
-for (k in 1:length(deltas)) {
-  for (d in 1:10) {
-    delta_max = deltas[k]
-    
-    #brownian bridge array
-    B <- list()
-    #importance sampling wights
-    P <- array(data = NA, c(nrow(X)-1,M))
-    #generating bridges
-    for (i in 1:(nrow(X)-1)) {
-      if(ID[i] == ID[i+1]){
-        N = ceiling((times[i+1] - times[i])/delta_max)
-        #N = max(2, N)
-        if(N != 1){
-          delta = (times[i+1] - times[i])
-          
-          #brownian bridge covariance matrix
-          sigma_matrix <- delta * outer(1 - 1:N/(N+1), 1:N/(N+1))
-          sigma_matrix <- lower.tri(sigma_matrix, TRUE) * sigma_matrix +
-            t(lower.tri(sigma_matrix) * sigma_matrix)
-          chol_m = (chol(sigma_matrix))
-          
-          
-          chol_m <- chol(sigma_matrix)
-          
-          b <- array(data = NA, c(2, M, N))
-          
-          
-          # Generate all M sample tracks at once
-          b[1, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-          b[2, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-          
-          B[[i]] = b
-          
-          P[i, 1:M] = -mvnfast::dmvn(b[1, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE) -
-            mvnfast::dmvn(b[2, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE)
-        }
-        
-        
-      } 
-    }
-    
-    #using paralellized and vectorized likelihood in optim
-    cl <- makeCluster(ncores)
-    
-    clusterExport(cl, varlist = c("X",  "M",
-                                  "covlist", "bilinearGradVec", "B", "P", 
-                                  "times", "ID", "delta_max"), envir = environment())
-    clusterEvalQ(cl, library(mvnfast))
-    cpp_path <- here("compute_lik_grad_full.cpp")
-    
-    # export the variable cpp_path (the name as a string)
-    clusterExport(cl, varlist = "cpp_path")
-    
-    # load Rcpp and source the file on all workers
-    clusterEvalQ(cl, {
-      library(Rcpp)
-      sourceCpp(cpp_path)
-    })
-    
-    
-    
-    t = Sys.time()
-    o = optim(par = c(0,0,0,0,1), fn = function(x) lik_grad(x, cl)$l, gr = function(x) lik_grad(x, cl)$g, method = "L-BFGS-B", lower = c(-Inf, -Inf,-Inf, -Inf, 0.0001))
-    t = Sys.time()-t
-    stopCluster(cl)
-    o
-    print(t)
-    
-    params[(k-1)*10 + d, ] = c(o$par, delta_max)
-    print(d)
-  }
-  df50 = data.frame(beta1 = params[,1], beta2 = params[,2], beta3 = params[,3], beta4 = params[,4], gammasq = params[,5],delta_max = params[,6])
-  
-  save(df, file = "sea_lion_deltamax_studyM=50.Rda")
-  
-}
-
-
-#sea lion estimates on grid using M=100 bridges
-M = 100
-deltas = exp(seq(log(0.01), log(25), length.out = 30))
-params = matrix(NA, ncol = 6, nrow = 10*length(deltas))
-for (k in 1:length(deltas)) {
-  for (d in 1:10) {
-    delta_max = deltas[k]
-    
-    #brownian bridge array
-    B <- list()
-    #importance sampling wights
-    P <- array(data = NA, c(nrow(X)-1,M))
-    #generating bridges
-    for (i in 1:(nrow(X)-1)) {
-      if(ID[i] == ID[i+1]){
-        N = ceiling((times[i+1] - times[i])/delta_max)
-        #N = max(2, N)
-        if(N != 1){
-          delta = (times[i+1] - times[i])
-          
-          #brownian bridge covariance matrix
-          sigma_matrix <- delta * outer(1 - 1:N/(N+1), 1:N/(N+1))
-          sigma_matrix <- lower.tri(sigma_matrix, TRUE) * sigma_matrix +
-            t(lower.tri(sigma_matrix) * sigma_matrix)
-          chol_m = (chol(sigma_matrix))
-          
-          
-          chol_m <- chol(sigma_matrix)
-          
-          b <- array(data = NA, c(2, M, N))
-          
-          
-          # Generate all M sample tracks at once
-          b[1, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-          b[2, 1:M, 1:N] <- mvnfast::rmvn(M, rep(0,N), sigma = chol_m, isChol = TRUE)
-          
-          B[[i]] = b
-          
-          P[i, 1:M] = -mvnfast::dmvn(b[1, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE) -
-            mvnfast::dmvn(b[2, 1:M, 1:N], rep(0,N), sigma = chol_m, isChol = TRUE, log = TRUE)
-        }
-        
-        
-      } 
-    }
-    
-    #using paralellized and vectorized likelihood in optim
-    cl <- makeCluster(ncores)
-    
-    clusterExport(cl, varlist = c("X",  "M",
-                                  "covlist", "bilinearGradVec", "B", "P", 
-                                  "times", "ID", "delta_max"), envir = environment())
-    clusterEvalQ(cl, library(mvnfast))
-    cpp_path <- here("compute_lik_grad_full.cpp")
-    
-    # export the variable cpp_path (the name as a string)
-    clusterExport(cl, varlist = "cpp_path")
-    
-    # load Rcpp and source the file on all workers
-    clusterEvalQ(cl, {
-      library(Rcpp)
-      sourceCpp(cpp_path)
-    })
-    
-    
-    
-    t = Sys.time()
-    o = optim(par = c(0,0,0,0,1), fn = function(x) lik_grad(x, cl)$l, gr = function(x) lik_grad(x, cl)$g, method = "L-BFGS-B", lower = c(-Inf, -Inf,-Inf, -Inf, 0.0001))
-    t = Sys.time()-t
-    stopCluster(cl)
-    o
-    print(t)
-    
-    params[(k-1)*10 + d, ] = c(o$par, delta_max)
-    print(d)
-  }
-  df100 = data.frame(beta1 = params[,1], beta2 = params[,2], beta3 = params[,3], beta4 = params[,4], gammasq = params[,5],delta_max = params[,6])
-  
-  save(df, file = "sea_lion_deltamax_studyM=100.Rda")
-  
-}
-
-
-
-
-# Plots
-
-load("sea_lion_deltamax_studyM=25.Rda")
-load("sea_lion_deltamax_studyM=50.Rda")
-load("sea_lion_deltamax_studyM=100.Rda")
-
-
-library(ggplot2)
-library(dplyr)
-#beta1
-z <- qnorm(0.95)  # 90% interval
-summarise_gauss <- function(df, label) {
-  df %>%
-    group_by(delta_max) %>%
-    summarise(
-      mu = median(beta1),
-      sd = sd(beta1),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lo = mu - z * sd,
-      hi = mu + z * sd,
-      M = label
+# combine all data
+df_all <- bind_rows(
+  mutate(df25, M = "M=25"),
+  mutate(df50, M = "M=50"),
+  mutate(df100, M = "M=100")
+) %>% 
+  pivot_longer(
+    cols = c(beta1, beta2, beta3, gammasq),
+    names_to = "par",
+    values_to = "mu"
+  ) %>% 
+  mutate(
+    par = dplyr::recode_factor(
+      par,
+      beta1   = '"Bathymetry"',
+      beta2   = '"Slope"',
+      beta3   = '"Distance to SSL sites"',
+      gammasq = 'gamma^2'
     )
-}
+  )
 
-sum25  <- summarise_gauss(df25,  "M=25")
-sum50  <- summarise_gauss(df50,  "M=50")
-sum100 <- summarise_gauss(df100, "M=100")
+z <- qnorm(0.95)
 
-sum_all <- bind_rows(sum25, sum50, sum100)
+# summarise estimates (median, sd, & confidence intervals)
+sum_all <- df_all %>%
+  group_by(par, delta_max, M) %>%
+  summarise(
+    sd = sd(mu),
+    mu = median(mu),
+    .groups = "drop"
+  ) %>% 
+  mutate(
+    lo = mu - z * sd,
+    hi = mu + z * sd
+  )
 
-ggplot() +
-  geom_point(data = df25,  aes(delta_max, beta1, color = "M=25"),  alpha = 0.1) +
-  geom_point(data = df50,  aes(delta_max, beta1, color = "M=50"),  alpha = 0.1) +
-  geom_point(data = df100, aes(delta_max, beta1, color = "M=100"), alpha = 0.1) +
-  #geom_ribbon(data = sum_all, aes(x = delta_max, ymin = lo, ymax = hi, fill = M, group = M), alpha = 0.15, colour = NA) +
-  geom_line(data = sum_all, aes(delta_max, mu, color = M)) +
-  #geom_line(data = sum_all, aes(delta_max, lo, color = M), linetype = "dashed") +
-  #geom_line(data = sum_all, aes(delta_max, hi, color = M), linetype = "dashed") +
+# Michelot 2019 estimates
+michelot_par_est <- data.frame(
+  par = c('"Bathymetry"', '"Slope"', '"Distance to SSL sites"', "gamma^2"),
+  mu = c(1.34e-4, 0.76e-3, -2.06e-5, 12.4),
+  lo = c(0.004e-4, -1.74e-3, -3.07e-5, 11.9),
+  hi = c(2.72e-4, 3.25e-3, -1.05e-5, 12.8)
+)
+
+
+michelot_par_est <- bind_rows(
+  mutate(michelot_par_est, delta_max = min(sum_all$delta_max)),
+  mutate(michelot_par_est, delta_max = max(sum_all$delta_max))
+)
+
+# levels for legend
+M_levels <- c("M=25", "M=50", "M=100")
+
+# plot
+p_delta <- ggplot(sum_all, aes(x = delta_max, y = mu)) +
+  # Michelot 2019 estimates
+  geom_ribbon(
+    data = michelot_par_est,
+    aes(x = delta_max, ymin = lo, ymax = hi),
+    inherit.aes = FALSE,
+    fill = "grey20",
+    alpha = 0.1,
+    show.legend = FALSE
+  ) +
+  geom_line(
+    data = michelot_par_est,
+    aes(x = delta_max, y = mu),
+    inherit.aes = FALSE,
+    colour = "grey20",
+    linetype = "dashed",
+    alpha = 0.5,
+    show.legend = FALSE
+  ) +
+  
+  # BBIS estimates
+  geom_point(
+    data = df_all,
+    aes(color = factor(M, levels = M_levels)),
+    alpha = 0.15,
+    stroke = NA,
+    show.legend = FALSE
+  ) +
+  geom_line(
+    aes(
+      color = factor(M, levels = M_levels),
+      linetype = factor(M, levels = M_levels)
+    ),
+    linewidth = 0.7
+  ) +
+  
+  facet_wrap(
+    ~ par,
+    scales = "free",
+    labeller = label_parsed
+  ) +
   
   scale_x_log10() +
-  labs(x = expression(Delta[max]), y = expression(beta[1]), color = NULL) +
+  
+  # blue -> red
+  scale_color_manual(
+    values = c(
+      "M=25" = "#2C7BB6",
+      "M=50" = "#7B3294",
+      "M=100" = "#D7191C"
+    ),
+    breaks = M_levels,
+    name = NULL
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "M=25" = "33",
+      "M=50" = "55",
+      "M=100" = "solid"
+    ),
+    breaks = M_levels,
+    name = NULL
+  ) +
+  
+  labs(
+    x = expression(Delta[max]),
+    y = expression(Estimate)
+  ) +
+  
   theme_bw()
 
+# save
+ggsave(here(path_figures, "sea_lion_deltamax_estimates.png"),
+       p_delta, width = 8, height = 6)
 
 
+# Utilisation distribution maps (Figure 11) ------------------------------- ####
 
-#beta2
-z <- qnorm(0.95)  # 90% interval
-summarise_gauss <- function(df, label) {
-  df %>%
-    group_by(delta_max) %>%
-    summarise(
-      mu = median(beta2),
-      sd = sd(beta2),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lo = mu - z * sd,
-      hi = mu + z * sd,
-      M = label
-    )
+# filtered Steller sea lion locations (km) for the overlaid points
+loc_df <- select(tracks, x, y)
+
+# covariate stack on the km grid (bathy, slope, d2site, d2shelf), as built above
+cov_stack <- crop(hbfull, buffer(ext(loc_df), lonlat = F, 0.02))
+
+# BBIS beta estimates at Delta_max = 0.01, M = 100 (median over replicates),
+# in covlist0 / cov_stack layer order
+beta_bbis <- df100 %>%
+  filter(delta_max == min(delta_max)) %>%
+  summarise(across(c(beta1, beta2, beta3), median)) %>%
+  as.numeric()
+
+# Michelot et al. (2019) EM estimates (langevinUD fit)
+beta_em <- michelot_par_est$mu[1:3]  # c(1.386441e-04, 9.205626e-02, -2.469842e-05, 3.566714e-06)
+# beta_em <- c(1.386441e-04, 9.205626e-02, -2.469842e-05, 3.566714e-06)
+
+# stationary UDs: nu(x) proportional to exp(sum_k beta_k c_k(x)), normalised to sum 1
+ud_bbis  <- ud_from_beta(beta_bbis, cov_stack)
+ud_em    <- ud_from_beta(beta_em,   cov_stack)
+ud_ratio <- ud_bbis/ud_em 
+
+# raster -> data frame for geom_raster
+rast_to_df <- function(r) {setNames(as.data.frame(r, xy = TRUE), c("x", "y", "value"))}
+
+ud_panel <- function(r, title, trans = "identity", limits = NULL,
+                     labels = label_scientific(digits = 1), box = NULL) {
+  # box: optional SpatExtent drawn as an outline (e.g. the area cropped to in another panel)
+  ggplot(rast_to_df(r), aes(x, y, fill = value)) +
+    geom_raster() +
+    geom_point(data = loc_df, aes(x, y), inherit.aes = FALSE,
+               alpha = 0.3, size = 0.1, stroke = NA, colour = "white") +
+    {if (!is.null(box)) annotate("rect", xmin = xmin(box), xmax = xmax(box),
+                                 ymin = ymin(box), ymax = ymax(box),
+                                 fill = NA, colour = "white", linewidth = 0.2)} +
+    scale_fill_viridis_c(name = title, trans = trans, limits = limits,
+                         na.value = "transparent", 
+                         labels   = labels) +
+    coord_equal(expand = FALSE) +
+    labs(x = "Easting (km)", y = "Northing (km)") +
+    theme_bw()
 }
 
-sum25  <- summarise_gauss(df25,  "M=25")
-sum50  <- summarise_gauss(df50,  "M=50")
-sum100 <- summarise_gauss(df100, "M=100")
 
-sum_all <- bind_rows(sum25, sum50, sum100)
+# shared colour range for the two UDs
+lim_ud <- c(0, max(c(values(ud_bbis), values(ud_em)), na.rm = TRUE))
+# area shown in panel c), outlined in panels a) and b)
+ud_ratio_crop <- crop_aspect(ud_ratio, ymin = 400)
+p_bbis  <- ud_panel(ud_bbis, limits = lim_ud, title = expression(nu), box = ext(ud_ratio_crop)) + #  expression(nu[DGE]))
+  labs(x = NULL, subtitle = expression("a)"~nu[DGE])) +
+  theme(plot.subtitle = element_text(hjust = -0.4))
+p_em    <- ud_panel(ud_em,  limits = lim_ud, title = expression(nu), box = ext(ud_ratio_crop)) + # expression(nu[EM]))
+  labs(x = NULL, y = NULL, subtitle = expression("b)"~nu[EM])) +
+  theme(plot.subtitle = element_text(hjust = -0.22))
 
-ggplot() +
-  geom_point(data = df25,  aes(delta_max, beta2, color = "M=25"),  alpha = 0.1) +
-  geom_point(data = df50,  aes(delta_max, beta2, color = "M=50"),  alpha = 0.1) +
-  geom_point(data = df100, aes(delta_max, beta2, color = "M=100"), alpha = 0.1) +
-  #geom_ribbon(data = sum_all, aes(x = delta_max, ymin = lo, ymax = hi, fill = M, group = M), alpha = 0.15, colour = NA) +
-  geom_line(data = sum_all, aes(delta_max, mu, color = M)) +
-  #geom_line(data = sum_all, aes(delta_max, lo, color = M), linetype = "dashed") +
-  #geom_line(data = sum_all, aes(delta_max, hi, color = M), linetype = "dashed") +
-  
-  scale_x_log10() +
-  labs(x = expression(Delta[max]), y = expression(beta[2]), color = NULL) +
-  theme_bw()
+p_ratio <- ggplot(rast_to_df(ud_ratio_crop), aes(x, y, fill = value)) +
+  geom_raster() +
+  geom_contour(aes(z = value), breaks = c(1),
+               colour = "grey", linewidth = 0.3) + 
+  scale_fill_ratio(range(values(ud_ratio_crop)),
+                   transform = "log10",
+                   name = expression(nu[DGE] / nu[EM]),
+                   breaks = c(1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1),
+                   labels = c(1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1)) +
+  coord_equal(expand = FALSE) +
+  labs(x = "Easting (km)", y = "Northing (km)",
+       subtitle = expression("c)" ~ nu[DGE] / nu[EM])) +
+  theme_bw() +
+  theme(plot.subtitle = element_text(hjust = -0.31))
 
+# combine
+fig_ud <- (p_bbis + p_em + plot_layout(guides = "collect")) / 
+  (p_ratio + patchwork::plot_spacer() + plot_layout(widths = c(1, 0.5)))
 
+ggsave(here(path_figures, "sea_lion_UD_figure11.pdf"),
+       fig_ud, width = 6, height = 4, device = cairo_pdf); browseURL(here(path_figures, "sea_lion_UD_figure11.pdf"))
 
+# Spatial covariate maps -------------------------------------------------- ####
+# the three modelled covariates on the same cropped km grid as the UD maps
+# (cov_stack), with the same locations overlaid; names as in the estimate plot
+cov_labs <- c(bathy  = "Bathymetry (m)",
+              slope  = "Slope",
+              d2site = "Distance to SSL sites (m)")
 
-#beta3
-z <- qnorm(0.95)  # 90% interval
-summarise_gauss <- function(df, label) {
-  df %>%
-    group_by(delta_max) %>%
-    summarise(
-      mu = median(beta3),
-      sd = sd(beta3),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lo = mu - z * sd,
-      hi = mu + z * sd,
-      M = label
-    )
-}
+p_covs <- Map(function(cov, lab, tag) {
+  ud_panel(cov_stack[[cov]], title = NULL,
+           labels = label_number(big.mark = ",")) +
+    labs(subtitle = sprintf("%s) %s", tag, lab)) +
+    theme(plot.title.position = "plot")   # subtitle flush with the y axis label
+}, names(cov_labs), cov_labs, letters[seq_along(cov_labs)])
 
-sum25  <- summarise_gauss(df25,  "M=25")
-sum50  <- summarise_gauss(df50,  "M=50")
-sum100 <- summarise_gauss(df100, "M=100")
+# y axis title on the first panel only
+p_covs[-1] <- lapply(p_covs[-1], function(p) p + labs(y = NULL))
+fig_covs   <- wrap_plots(p_covs, nrow = 1)
 
-sum_all <- bind_rows(sum25, sum50, sum100)
+ggsave(here(path_figures, "sea_lion_covariates.pdf"),
+       fig_covs, width = 10, height = 2.3, device = cairo_pdf); #browseURL(here(path_figures, "sea_lion_covariates.pdf"))
 
-ggplot() +
-  geom_point(data = df25,  aes(delta_max, beta3, color = "M=25"),  alpha = 0.1) +
-  geom_point(data = df50,  aes(delta_max, beta3, color = "M=50"),  alpha = 0.1) +
-  geom_point(data = df100, aes(delta_max, beta3, color = "M=100"), alpha = 0.1) +
-  #geom_ribbon(data = sum_all, aes(x = delta_max, ymin = lo, ymax = hi, fill = M, group = M), alpha = 0.15, colour = NA) +
-  geom_line(data = sum_all, aes(delta_max, mu, color = M)) +
-  #geom_line(data = sum_all, aes(delta_max, lo, color = M), linetype = "dashed") +
-  #geom_line(data = sum_all, aes(delta_max, hi, color = M), linetype = "dashed") +
-  
-  scale_x_log10() +
-  labs(x = expression(Delta[max]), y = expression(beta[3]), color = NULL) +
-  theme_bw()
-
-
-
-
-#beta4
-z <- qnorm(0.95)  # 90% interval
-summarise_gauss <- function(df, label) {
-  df %>%
-    group_by(delta_max) %>%
-    summarise(
-      mu = median(beta4),
-      sd = sd(beta4),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lo = mu - z * sd,
-      hi = mu + z * sd,
-      M = label
-    )
-}
-
-sum25  <- summarise_gauss(df25,  "M=25")
-sum50  <- summarise_gauss(df50,  "M=50")
-sum100 <- summarise_gauss(df100, "M=100")
-
-sum_all <- bind_rows(sum25, sum50, sum100)
-
-ggplot() +
-  geom_point(data = df25,  aes(delta_max, beta4, color = "M=25"),  alpha = 0.1) +
-  geom_point(data = df50,  aes(delta_max, beta4, color = "M=50"),  alpha = 0.1) +
-  geom_point(data = df100, aes(delta_max, beta4, color = "M=100"), alpha = 0.1) +
-  #geom_ribbon(data = sum_all, aes(x = delta_max, ymin = lo, ymax = hi, fill = M, group = M), alpha = 0.15, colour = NA) +
-  geom_line(data = sum_all, aes(delta_max, mu, color = M)) +
-  #geom_line(data = sum_all, aes(delta_max, lo, color = M), linetype = "dashed") +
-  #geom_line(data = sum_all, aes(delta_max, hi, color = M), linetype = "dashed") +
-  
-  scale_x_log10() +
-  labs(x = expression(Delta[max]), y = expression(beta[4]), color = NULL) +
-  theme_bw()
-
-
-
-#gammasq
-z <- qnorm(0.95)  # 90% interval
-summarise_gauss <- function(df, label) {
-  df %>%
-    group_by(delta_max) %>%
-    summarise(
-      mu = median(gammasq),
-      sd = sd(gammasq),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lo = mu - z * sd,
-      hi = mu + z * sd,
-      M = label
-    )
-}
-
-sum25  <- summarise_gauss(df25,  "M=25")
-sum50  <- summarise_gauss(df50,  "M=50")
-sum100 <- summarise_gauss(df100, "M=100")
-
-sum_all <- bind_rows(sum25, sum50, sum100)
-
-ggplot() +
-  geom_point(data = df25,  aes(delta_max, gammasq, color = "M=25"),  alpha = 0.1) +
-  geom_point(data = df50,  aes(delta_max, gammasq, color = "M=50"),  alpha = 0.1) +
-  geom_point(data = df100, aes(delta_max, gammasq, color = "M=100"), alpha = 0.1) +
-  #geom_ribbon(data = sum_all, aes(x = delta_max, ymin = lo, ymax = hi, fill = M, group = M), alpha = 0.15, colour = NA) +
-  geom_line(data = sum_all, aes(delta_max, mu, color = M)) +
-  #geom_line(data = sum_all, aes(delta_max, lo, color = M), linetype = "dashed") +
-  #geom_line(data = sum_all, aes(delta_max, hi, color = M), linetype = "dashed") +
-  
-  scale_x_log10() +
-  labs(x = expression(Delta[max]), y = expression(gamma^2), color = NULL) +
-  theme_bw()
-
-
+# # Plots ------------------------------------------------------------------- ####
+# # prep workspace
+# load_lib(ggplot2, dplyr, tidyr, patchwork)
+# 
+# # import estimates
+# load(here(path_results, "sea_lion_deltamax_studyM=25.Rda"))
+# load(here(path_results, "sea_lion_deltamax_studyM=50.Rda"))
+# load(here(path_results, "sea_lion_deltamax_studyM=100.Rda"))
+# 
+# ## Estimates vs Delta_max ####
+# # combine the M = 25/50/100 runs and stack the displayed parameters:
+# # bathymetry = beta1, distance to sites = beta3, slope = beta2, gamma^2 = gammasq
+# # (beta4, distance to shelf, is not shown)
+# params_long <- bind_rows(df25  %>% mutate(M = "M=25"),
+#                          df50  %>% mutate(M = "M=50"),
+#                          df100 %>% mutate(M = "M=100")) %>%
+#   pivot_longer(c(beta1, beta3, beta2, gammasq),
+#                names_to = "param", values_to = "value") %>%
+#   mutate(param = factor(param, levels = c("beta1", "beta3", "beta2", "gammasq")),
+#          M     = factor(M,     levels = c("M=25", "M=50", "M=100")))
+# 
+# # median estimate per delta_max for the summary lines
+# params_med <- params_long %>%
+#   group_by(param, M, delta_max) %>%
+#   summarise(mu = median(value), .groups = "drop")
+# 
+# # Michelot et al. (2019), Table 1 'All individuals': estimate and 95% CI.
+# # table scalings: beta1 (x1e-4), beta2 (x1e-3), beta3 (x1e-5), gamma^2 (x1)
+# michelot <- data.frame(
+#   param = factor(c("beta1", "beta2", "beta3", "gammasq"),
+#                  levels = c("beta1", "beta3", "beta2", "gammasq")),
+#   est = c(1.34e-4,  0.76e-3, -2.06e-5, 12.4),
+#   lo  = c(0.004e-4, -1.74e-3, -3.07e-5, 11.9),
+#   hi  = c(2.72e-4,   3.25e-3, -1.05e-5, 12.8))
+# michelot <- rbind(mutate(michelot, x = 0.01),
+#       mutate(michelot, x = 25))
+# 
+# # parsed facet-strip labels
+# param_labs <- as_labeller(c(beta1   = "Bathymetry",
+#                             beta3   = "Distance~to~SSL~sites",
+#                             beta2   = "Slope",
+#                             gammasq = "gamma^2"), label_parsed)
+# 
+# p_delta <- ggplot() +
+#   geom_ribbon(data = michelot, aes(x, est, ymin = lo, ymax = hi),
+#               fill = "grey80", alpha = 0.5) + 
+#   geom_line(data = michelot, aes(x, est),
+#             colour = "grey40", linetype = "dashed") + 
+#   geom_point(data = params_long, aes(delta_max, value, colour = M), alpha = 0.12) +
+#   geom_line(data = params_med, aes(delta_max, mu, colour = M, linetype = M)) +
+#   facet_wrap(~ param, scales = "free_y", labeller = param_labs) +
+#   scale_x_log10() +
+#   scale_colour_manual(values = c("M=25"  = "#3B6DB5",
+#                                  "M=50"  = "#7B3FA0",
+#                                  "M=100" = "#D62728")) +
+#   scale_linetype_manual(values = c("M=25"  = "dashed",
+#                                    "M=50"  = "longdash",
+#                                    "M=100" = "solid")) +
+#   labs(x = expression(Delta[max]), y = "Estimate", colour = NULL, linetype = NULL) +
+#   theme_bw()
+# p_delta
+# 
+# 
